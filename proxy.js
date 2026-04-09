@@ -218,6 +218,37 @@ function reverseMap(text, config) {
   return result;
 }
 
+// Maximum keyword length across all reverse-map patterns.
+function maxPatternLen(config) {
+  let max = 0;
+  for (const [sanitized] of config.reverseMap) {
+    if (sanitized.length > max) max = sanitized.length;
+  }
+  return max;
+}
+
+// Stateful streaming reverse-mapper that buffers potential partial matches
+// at chunk boundaries. Holds back maxPatternLen-1 bytes between chunks.
+function createStreamReverser(config) {
+  const holdBack = maxPatternLen(config) - 1;
+  let pending = '';
+
+  return {
+    write(chunk) {
+      pending += chunk;
+      if (pending.length <= holdBack) return '';
+      const safe = pending.slice(0, pending.length - holdBack);
+      pending = pending.slice(pending.length - holdBack);
+      return reverseMap(safe, config);
+    },
+    flush() {
+      const rest = pending;
+      pending = '';
+      return reverseMap(rest, config);
+    }
+  };
+}
+
 // ─── Server ─────────────────────────────────────────────────────────────────
 function startServer(config) {
   let requestCount = 0;
@@ -299,13 +330,19 @@ function startServer(config) {
       }, (upRes) => {
         console.log(`[${ts}] #${reqNum} > ${upRes.statusCode}`);
 
-        // For SSE streaming responses, reverse-map each chunk
+        // For SSE streaming responses, reverse-map with chunk boundary buffering
         if (upRes.headers['content-type'] && upRes.headers['content-type'].includes('text/event-stream')) {
           res.writeHead(upRes.statusCode, upRes.headers);
+          const reverser = createStreamReverser(config);
           upRes.on('data', (chunk) => {
-            res.write(reverseMap(chunk.toString(), config));
+            const out = reverser.write(chunk.toString());
+            if (out) res.write(out);
           });
-          upRes.on('end', () => res.end());
+          upRes.on('end', () => {
+            const tail = reverser.flush();
+            if (tail) res.write(tail);
+            res.end();
+          });
         }
         // For JSON responses (errors, non-streaming), buffer and reverse-map
         else {
