@@ -15,6 +15,7 @@
  *
  * Usage:
  *   node proxy.js [--port 18801] [--config config.json]
+ *                  [--chatlog chat.log] [--no-cache]
  *
  * Quick start:
  *   1. Authenticate Claude Code: claude auth login
@@ -31,6 +32,7 @@ const os = require('os');
 
 // ─── Defaults ───────────────────────────────────────────────────────────────
 const DEFAULT_PORT = 18801;
+const DEFAULT_CHATLOG = 'chat.log';
 const UPSTREAM_HOST = 'api.anthropic.com';
 
 // Claude Code billing identifier -- injected into the system prompt
@@ -87,9 +89,15 @@ function loadConfig() {
   let configPath = null;
   let port = DEFAULT_PORT;
 
+  let chatlogPath = null;
+  let cacheEnabled = true;
+
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--port' && args[i + 1]) port = parseInt(args[i + 1]);
     if (args[i] === '--config' && args[i + 1]) configPath = args[i + 1];
+    if (args[i] === '--chatlog' && args[i + 1]) chatlogPath = args[i + 1];
+    if (args[i] === '--chatlog' && (!args[i + 1] || args[i + 1].startsWith('--'))) chatlogPath = DEFAULT_CHATLOG;
+    if (args[i] === '--no-cache') cacheEnabled = false;
   }
 
   let config = {};
@@ -157,6 +165,8 @@ function loadConfig() {
   return {
     port: config.port || port,
     credsPath,
+    chatlogPath,
+    cacheEnabled,
     replacements: config.replacements || DEFAULT_REPLACEMENTS,
     reverseMap: config.reverseMap || DEFAULT_REVERSE_MAP
   };
@@ -184,29 +194,147 @@ function processBody(bodyStr, config) {
     modified = modified.split(find).join(replace);
   }
 
-  // 2. Inject billing block into system prompt
-  const sysArrayIdx = modified.indexOf('"system":[');
-  if (sysArrayIdx !== -1) {
-    const insertAt = sysArrayIdx + '"system":['.length;
-    modified = modified.slice(0, insertAt) + BILLING_BLOCK + ',' + modified.slice(insertAt);
-  } else if (modified.includes('"system":"')) {
-    const sysStart = modified.indexOf('"system":"');
-    let i = sysStart + '"system":"'.length;
-    while (i < modified.length) {
-      if (modified[i] === '\\') { i += 2; continue; }
-      if (modified[i] === '"') break;
-      i++;
+  // 2. Parse JSON for structured modifications (billing + cache_control)
+  const CACHE_1H = { type: 'ephemeral', ttl: '1h' };
+  try {
+    const parsed = JSON.parse(modified);
+
+    // Inject billing block into system prompt
+    const billingBlock = JSON.parse(BILLING_BLOCK);
+    if (Array.isArray(parsed.system)) {
+      parsed.system.unshift(billingBlock);
+    } else if (typeof parsed.system === 'string') {
+      parsed.system = [billingBlock, { type: 'text', text: parsed.system }];
+    } else {
+      parsed.system = [billingBlock];
     }
-    const sysEnd = i + 1;
-    const originalSysStr = modified.slice(sysStart + '"system":'.length, sysEnd);
-    modified = modified.slice(0, sysStart)
-      + '"system":[' + BILLING_BLOCK + ',{"type":"text","text":' + originalSysStr + '}]'
-      + modified.slice(sysEnd);
-  } else {
-    modified = '{"system":[' + BILLING_BLOCK + '],' + modified.slice(1);
+
+    // Add cache_control breakpoints (1h TTL) for prompt caching
+    if (config.cacheEnabled) {
+      // Last system block
+      if (Array.isArray(parsed.system) && parsed.system.length > 0) {
+        parsed.system[parsed.system.length - 1].cache_control = CACHE_1H;
+      }
+
+      // Last tool
+      if (Array.isArray(parsed.tools) && parsed.tools.length > 0) {
+        parsed.tools[parsed.tools.length - 1].cache_control = CACHE_1H;
+      }
+
+      // Last user message (caches entire conversation history)
+      if (Array.isArray(parsed.messages)) {
+        for (let i = parsed.messages.length - 1; i >= 0; i--) {
+          if (parsed.messages[i].role === 'user') {
+            const msg = parsed.messages[i];
+            if (Array.isArray(msg.content) && msg.content.length > 0) {
+              msg.content[msg.content.length - 1].cache_control = CACHE_1H;
+            } else if (typeof msg.content === 'string') {
+              msg.content = [{ type: 'text', text: msg.content, cache_control: CACHE_1H }];
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    modified = JSON.stringify(parsed);
+  } catch(e) {
+    // Fallback to string-based injection if JSON parse fails
+    const sysArrayIdx = modified.indexOf('"system":[');
+    if (sysArrayIdx !== -1) {
+      const insertAt = sysArrayIdx + '"system":['.length;
+      modified = modified.slice(0, insertAt) + BILLING_BLOCK + ',' + modified.slice(insertAt);
+    } else if (modified.includes('"system":"')) {
+      const sysStart = modified.indexOf('"system":"');
+      let i = sysStart + '"system":"'.length;
+      while (i < modified.length) {
+        if (modified[i] === '\\') { i += 2; continue; }
+        if (modified[i] === '"') break;
+        i++;
+      }
+      const sysEnd = i + 1;
+      const originalSysStr = modified.slice(sysStart + '"system":'.length, sysEnd);
+      modified = modified.slice(0, sysStart)
+        + '"system":[' + BILLING_BLOCK + ',{"type":"text","text":' + originalSysStr + '}]'
+        + modified.slice(sysEnd);
+    } else {
+      modified = '{"system":[' + BILLING_BLOCK + '],' + modified.slice(1);
+    }
   }
 
   return modified;
+}
+
+// ─── Chat Log ──────────────────────────────────────────────────────────────
+function chatLog(config, text) {
+  if (!config.chatlogPath) return;
+  fs.appendFileSync(config.chatlogPath, text);
+}
+
+function extractMessageText(msg) {
+  if (!msg) return '';
+  if (typeof msg.content === 'string') return msg.content;
+  if (!Array.isArray(msg.content)) return '';
+  const parts = [];
+  for (const block of msg.content) {
+    if (block.type === 'text') {
+      parts.push(block.text);
+    } else if (block.type === 'tool_use') {
+      parts.push(`[tool_use: ${block.name}(${JSON.stringify(block.input)})]`);
+    } else if (block.type === 'tool_result') {
+      const content = typeof block.content === 'string' ? block.content
+        : Array.isArray(block.content) ? block.content.map(b => b.text || '').join('') : '';
+      parts.push(`[tool_result: ${content}]`);
+    } else if (block.type === 'thinking') {
+      parts.push(`[thinking]\n${block.thinking || ''}`);
+    }
+  }
+  return parts.join('\n');
+}
+
+function logRequest(config, reqNum, bodyStr) {
+  if (!config.chatlogPath) return;
+  try {
+    const parsed = JSON.parse(bodyStr);
+    const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const model = parsed.model || '?';
+    const stream = parsed.stream ? 'stream' : 'sync';
+
+    let out = `\n${'═'.repeat(70)}\n`;
+    out += `#${reqNum} [${ts}] model=${model} ${stream}\n`;
+    out += `${'═'.repeat(70)}\n`;
+
+    if (parsed.system) {
+      const sysTxt = typeof parsed.system === 'string' ? parsed.system
+        : Array.isArray(parsed.system) ? parsed.system.map(b => b.text || '').join('\n') : '';
+      if (sysTxt.length > 0) {
+        out += `\n── SYSTEM (${sysTxt.length} chars) ──\n${sysTxt}\n`;
+      }
+    }
+
+    if (Array.isArray(parsed.messages)) {
+      for (const msg of parsed.messages) {
+        const role = (msg.role || '?').toUpperCase();
+        const text = extractMessageText(msg);
+        out += `\n── ${role} ──\n${text}\n`;
+      }
+    }
+
+    chatLog(config, out);
+  } catch(e) { /* not JSON */ }
+}
+
+function logResponse(config, reqNum, usage, stopReason, contentText) {
+  if (!config.chatlogPath) return;
+  let out = `\n── ASSISTANT ──\n${contentText}\n`;
+  if (usage) {
+    out += `\n── TOKENS ──\n`;
+    out += `input=${usage.input_tokens || 0} output=${usage.output_tokens || 0}`;
+    out += ` cache_read=${usage.cache_read_input_tokens || 0}`;
+    out += ` cache_create=${usage.cache_creation_input_tokens || 0}`;
+    out += ` stop=${stopReason || '?'}\n`;
+  }
+  chatLog(config, out);
 }
 
 // ─── Response Processing ────────────────────────────────────────────────────
@@ -322,7 +450,19 @@ function startServer(config) {
       headers['anthropic-beta'] = betas.join(',');
 
       const ts = new Date().toISOString().substring(11, 19);
-      console.log(`[${ts}] #${reqNum} ${req.method} ${req.url} (${body.length}b)`);
+
+      // Log request details: model, message count, streaming
+      let reqModel = '?', reqMsgCount = 0, reqStream = false;
+      try {
+        const parsed = JSON.parse(bodyStr);
+        reqModel = parsed.model || '?';
+        reqMsgCount = Array.isArray(parsed.messages) ? parsed.messages.length : 0;
+        reqStream = !!parsed.stream;
+      } catch(e) { /* not JSON */ }
+      console.log(`[${ts}] #${reqNum} ${req.method} ${req.url} (${body.length}b) model=${reqModel} msgs=${reqMsgCount} stream=${reqStream}`);
+
+      // Chat log: log the request messages
+      logRequest(config, reqNum, bodyStr);
 
       const upstream = https.request({
         hostname: UPSTREAM_HOST, port: 443,
@@ -330,17 +470,63 @@ function startServer(config) {
       }, (upRes) => {
         console.log(`[${ts}] #${reqNum} > ${upRes.statusCode}`);
 
-        // For SSE streaming responses, reverse-map with chunk boundary buffering
+        // For SSE streaming responses, reverse-map with chunk boundary buffering + extract usage
         if (upRes.headers['content-type'] && upRes.headers['content-type'].includes('text/event-stream')) {
           res.writeHead(upRes.statusCode, upRes.headers);
           const reverser = createStreamReverser(config);
+          // Accumulate response text and usage for chat log
+          let sseText = '', sseThinking = '';
+          let sseUsage = null, sseStop = null;
+          let sseToolUses = [];
+
           upRes.on('data', (chunk) => {
-            const out = reverser.write(chunk.toString());
+            const text = chunk.toString();
+            // Extract content, usage, and tool_use from SSE events
+            for (const line of text.split('\n')) {
+              if (!line.startsWith('data: ')) continue;
+              try {
+                const evt = JSON.parse(line.slice(6));
+                if (evt.type === 'message_start' && evt.message && evt.message.usage) {
+                  const u = evt.message.usage;
+                  sseUsage = { ...u };
+                  console.log(`[${ts}] #${reqNum}   tokens_in=${u.input_tokens || 0} cache_read=${u.cache_read_input_tokens || 0} cache_create=${u.cache_creation_input_tokens || 0}`);
+                }
+                if (evt.type === 'content_block_start' && evt.content_block) {
+                  if (evt.content_block.type === 'tool_use') {
+                    sseToolUses.push({ name: evt.content_block.name, input: '' });
+                  }
+                }
+                if (evt.type === 'content_block_delta' && evt.delta) {
+                  if (evt.delta.type === 'text_delta') sseText += evt.delta.text || '';
+                  if (evt.delta.type === 'thinking_delta') sseThinking += evt.delta.thinking || '';
+                  if (evt.delta.type === 'input_json_delta' && sseToolUses.length > 0) {
+                    sseToolUses[sseToolUses.length - 1].input += evt.delta.partial_json || '';
+                  }
+                }
+                if (evt.type === 'message_delta') {
+                  const u = evt.usage || {};
+                  if (sseUsage) Object.assign(sseUsage, u);
+                  else sseUsage = { ...u };
+                  sseStop = evt.delta && evt.delta.stop_reason || '?';
+                  console.log(`[${ts}] #${reqNum}   tokens_out=${u.output_tokens || 0} stop=${sseStop}`);
+                }
+              } catch(e) { /* not JSON line */ }
+            }
+            // Use chunk boundary buffering for reverse mapping
+            const out = reverser.write(text);
             if (out) res.write(out);
           });
           upRes.on('end', () => {
             const tail = reverser.flush();
             if (tail) res.write(tail);
+            // Chat log: write accumulated response
+            let content = '';
+            if (sseThinking) content += `[thinking]\n${sseThinking}\n\n`;
+            content += sseText;
+            for (const tu of sseToolUses) {
+              content += `\n[tool_use: ${tu.name}(${tu.input})]`;
+            }
+            logResponse(config, reqNum, sseUsage, sseStop, content);
             res.end();
           });
         }
@@ -350,6 +536,21 @@ function startServer(config) {
           upRes.on('data', (c) => respChunks.push(c));
           upRes.on('end', () => {
             let respBody = Buffer.concat(respChunks).toString();
+            // Log usage from JSON response
+            try {
+              const parsed = JSON.parse(respBody);
+              if (parsed.usage) {
+                const u = parsed.usage;
+                console.log(`[${ts}] #${reqNum}   tokens_in=${u.input_tokens || 0} tokens_out=${u.output_tokens || 0} cache_read=${u.cache_read_input_tokens || 0} cache_create=${u.cache_creation_input_tokens || 0} stop=${parsed.stop_reason || '?'}`);
+              }
+              if (parsed.error) {
+                console.log(`[${ts}] #${reqNum}   error: ${parsed.error.type}: ${parsed.error.message}`);
+              }
+              // Chat log: write JSON response
+              const contentText = parsed.content ? extractMessageText({ content: parsed.content })
+                : parsed.error ? `[ERROR] ${parsed.error.type}: ${parsed.error.message}` : respBody.slice(0, 500);
+              logResponse(config, reqNum, parsed.usage || null, parsed.stop_reason || null, contentText);
+            } catch(e) { /* not JSON */ }
             respBody = reverseMap(respBody, config);
             const newHeaders = { ...upRes.headers };
             newHeaders['content-length'] = Buffer.byteLength(respBody);
@@ -383,6 +584,8 @@ function startServer(config) {
       console.log(`  Token expires: ${h}h`);
       console.log(`  Patterns:      ${config.replacements.length} sanitization + ${config.reverseMap.length} reverse`);
       console.log(`  Credentials:   ${config.credsPath}`);
+      console.log(`  Cache (1h):    ${config.cacheEnabled ? 'enabled' : 'disabled'}`);
+      console.log(`  Chat log:      ${config.chatlogPath || 'disabled'}`);
       console.log(`\n  Ready. Set openclaw.json baseUrl to http://127.0.0.1:${config.port}\n`);
     } catch (e) {
       console.error(`  Started on port ${config.port} but credentials error: ${e.message}`);
